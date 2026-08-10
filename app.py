@@ -3,9 +3,14 @@ from flask_cors import CORS
 import requests
 import re
 import json
+import logging
 
 app = Flask(__name__)
 CORS(app)
+
+# Enable logging
+logging.basicConfig(level=logging.DEBUG)
+logger = logging.getLogger(__name__)
 
 @app.route('/')
 def home():
@@ -18,34 +23,44 @@ def home():
 @app.route('/download', methods=['POST'])
 def download():
     try:
+        logger.info("Download request received")
+        
         data = request.get_json()
         post_url = data.get('url')
         
+        logger.info(f"URL received: {post_url}")
+        
         if not post_url:
+            logger.error("No URL provided")
             return jsonify({
                 "success": False,
                 "error": "URL is required"
             }), 400
         
         shortcode = extract_shortcode(post_url)
+        logger.info(f"Shortcode extracted: {shortcode}")
+        
         if not shortcode:
+            logger.error("Invalid URL format")
             return jsonify({
                 "success": False,
                 "error": "Invalid Instagram URL"
             }), 400
         
-        # Method 1: Try embed endpoint
         result = download_from_embed(shortcode)
         
         if result:
+            logger.info("Download successful")
             return jsonify(result)
         
+        logger.error("Could not fetch media")
         return jsonify({
             "success": False,
             "error": "Could not fetch media"
         }), 500
         
     except Exception as e:
+        logger.exception(f"Error in download: {str(e)}")
         return jsonify({
             "success": False,
             "error": str(e)
@@ -54,6 +69,7 @@ def download():
 def download_from_embed(shortcode):
     try:
         embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+        logger.info(f"Fetching embed URL: {embed_url}")
         
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -61,7 +77,14 @@ def download_from_embed(shortcode):
         }
         
         response = requests.get(embed_url, headers=headers, timeout=30)
+        logger.info(f"Response status: {response.status_code}")
+        
+        if response.status_code != 200:
+            logger.error(f"Bad response: {response.status_code}")
+            return None
+        
         html = response.text
+        logger.info(f"HTML length: {len(html)}")
         
         media_items = []
         caption = ""
@@ -69,6 +92,8 @@ def download_from_embed(shortcode):
         # Extract video URLs
         video_pattern = r'"video_url":"([^"]+)"'
         videos = re.findall(video_pattern, html)
+        logger.info(f"Found {len(videos)} videos")
+        
         for video in videos:
             video_url = video.replace('\\/', '/')
             media_items.append({
@@ -81,6 +106,8 @@ def download_from_embed(shortcode):
         if not media_items:
             image_pattern = r'"display_url":"([^"]+)"'
             images = re.findall(image_pattern, html)
+            logger.info(f"Found {len(images)} images")
+            
             seen = set()
             for image in images:
                 image_url = image.replace('\\/', '/')
@@ -99,59 +126,21 @@ def download_from_embed(shortcode):
         if caption_match:
             caption = caption_match.group(1).replace('\\n', '\n').replace('\\/', '/')
         
-        # Check for carousel
-        carousel_pattern = r'"edge_sidecar_to_children".*?"edges":\[(.*?)\]'
-        carousel_match = re.search(carousel_pattern, html, re.DOTALL)
+        logger.info(f"Total media items: {len(media_items)}")
         
-        if carousel_match:
-            edges = carousel_match.group(1)
-            
-            # Extract all videos from carousel
-            carousel_videos = re.findall(r'"video_url":"([^"]+)"', edges)
-            for video in carousel_videos:
-                video_url = video.replace('\\/', '/')
-                if not any(item['url'] == video_url for item in media_items):
-                    media_items.append({
-                        "type": "video",
-                        "url": video_url,
-                        "thumbnailUrl": None
-                    })
-            
-            # Extract all images from carousel
-            carousel_images = re.findall(r'"display_url":"([^"]+)"', edges)
-            seen_carousel = set()
-            for image in carousel_images:
-                image_url = image.replace('\\/', '/')
-                if ('cdninstagram' in image_url or 'fbcdn' in image_url) and image_url not in seen_carousel:
-                    seen_carousel.add(image_url)
-                    if not any(item['url'] == image_url for item in media_items):
-                        media_items.append({
-                            "type": "image",
-                            "url": image_url,
-                            "thumbnailUrl": None
-                        })
-        
-        # Remove duplicates
-        unique_media = []
-        seen_urls = set()
-        for item in media_items:
-            if item['url'] not in seen_urls:
-                seen_urls.add(item['url'])
-                unique_media.append(item)
-        
-        if unique_media:
+        if media_items:
             return {
                 "success": True,
                 "data": {
                     "caption": caption,
-                    "mediaItems": unique_media
+                    "mediaItems": media_items
                 }
             }
         
         return None
         
     except Exception as e:
-        print(f"Error in download_from_embed: {e}")
+        logger.exception(f"Error in download_from_embed: {str(e)}")
         return None
 
 def extract_shortcode(url):
