@@ -1,9 +1,10 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import instaloader
+import requests
 import logging
 from datetime import datetime
 import re
+import json
 
 app = Flask(__name__)
 CORS(app)
@@ -17,8 +18,8 @@ active_sessions = {}
 def home():
     return jsonify({
         "status": "ok",
-        "message": "Instagram Downloader API",
-        "version": "7.0.0",
+        "message": "Instagram Downloader API (Direct Session)",
+        "version": "8.0.0",
         "activeSessions": len(active_sessions)
     })
 
@@ -34,66 +35,22 @@ def login_with_cookies():
             return jsonify({"success": False, "error": "Cookies required"}), 400
         
         cookie_dict = parse_cookies(cookies_input)
-        
         sessionid = cookie_dict.get('sessionid', '')
         ds_user_id = cookie_dict.get('ds_user_id', '')
-        csrftoken = cookie_dict.get('csrftoken', '')
-        mid = cookie_dict.get('mid', '')
-        ig_did = cookie_dict.get('ig_did', '')
         
         if not sessionid:
             return jsonify({"success": False, "error": "sessionid not found"}), 400
         
-        # Create Instaloader with custom settings
-        L = instaloader.Instaloader(
-            quiet=True,
-            download_pictures=False,
-            download_videos=False,
-            download_video_thumbnails=False,
-            download_geotags=False,
-            download_comments=False,
-            save_metadata=False,
-            compress_json=False,
-            user_agent='Instagram 269.0.0.18.75 Android (30/11; 420dpi; 1080x2260; OnePlus; ONEPLUS A6003; OnePlus6; qcom; en_US; 458229237)'
-        )
-        
-        # Set all cookies properly
-        for key, value in cookie_dict.items():
-            L.context._session.cookies.set(
-                key, 
-                value, 
-                domain='.instagram.com',
-                path='/'
-            )
-        
-        # Set important headers
-        L.context._session.headers.update({
-            'User-Agent': 'Instagram 269.0.0.18.75 Android (30/11; 420dpi; 1080x2260; OnePlus; ONEPLUS A6003; OnePlus6; qcom; en_US; 458229237)',
-            'Accept': '*/*',
-            'Accept-Language': 'en-US',
-            'Accept-Encoding': 'gzip, deflate',
-            'X-IG-App-ID': '936619743392459',
-            'X-IG-WWW-Claim': '0',
-            'X-ASBD-ID': '198387',
-            'X-CSRFToken': csrftoken,
-            'X-Instagram-AJAX': '1006888497',
-            'X-Requested-With': 'XMLHttpRequest',
-        })
-        
-        # Set context username
-        if ds_user_id:
-            L.context.username = ds_user_id
-        
-        # Store session
+        # Store full raw cookies
         session_key = sessionid
         active_sessions[session_key] = {
-            'loader': L,
+            'cookie_string': cookies_input,
+            'cookie_dict': cookie_dict,
             'username': ds_user_id or 'user',
-            'cookies': cookie_dict,
             'logged_in_at': datetime.now().isoformat()
         }
         
-        logger.info(f"Session created successfully for user: {ds_user_id}")
+        logger.info(f"Session saved for user: {ds_user_id}")
         
         return jsonify({
             "success": True,
@@ -115,8 +72,8 @@ def logout():
 def download():
     try:
         data = request.get_json()
-        post_url = data.get('url')
-        sessionid = data.get('sessionid')
+        post_url = data.get('url', '')
+        sessionid = data.get('sessionid', '')
         
         logger.info(f"Download request: {post_url}")
         
@@ -129,105 +86,183 @@ def download():
         # Find session
         session_data = None
         for key, value in active_sessions.items():
-            if sessionid in key:
+            if sessionid in key or key in sessionid:
                 session_data = value
                 break
         
         if not session_data:
-            return jsonify({"success": False, "error": "Session expired"}), 401
+            return jsonify({"success": False, "error": "نشست منقضی شده. لطفاً دوباره وارد شوید"}), 401
         
         shortcode = extract_shortcode(post_url)
         if not shortcode:
-            return jsonify({"success": False, "error": "Invalid URL"}), 400
+            return jsonify({"success": False, "error": "لینک نامعتبر است"}), 400
         
-        L = session_data['loader']
+        # Make direct HTTP request using user's cookies
+        result = fetch_media_direct(shortcode, session_data['cookie_dict'])
         
-        logger.info(f"Fetching post: {shortcode}")
-        
-        try:
-            # Try to get post with error handling
-            post = instaloader.Post.from_shortcode(L.context, shortcode)
+        if result and result.get('success'):
+            return jsonify(result)
+        else:
+            error_msg = result.get('error') if result else "امکان دریافت اطلاعات پست وجود ندارد"
+            return jsonify({"success": False, "error": error_msg}), 500
             
-            media_items = []
-            caption = post.caption or ""
+    except Exception as e:
+        logger.exception(f"Download error: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+def fetch_media_direct(shortcode, cookie_dict):
+    session = requests.Session()
+    
+    # Set cookies
+    for k, v in cookie_dict.items():
+        session.cookies.set(k, v, domain='.instagram.com')
+        
+    csrftoken = cookie_dict.get('csrftoken', '')
+    
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'X-CSRFToken': csrftoken,
+        'X-IG-App-ID': '936619743392459',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Referer': f'https://www.instagram.com/p/{shortcode}/'
+    }
+    
+    # Method 1: Web JSON Endpoint
+    try:
+        url = f"https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis"
+        logger.info(f"Direct request to: {url}")
+        
+        res = session.get(url, headers=headers, timeout=15)
+        logger.info(f"Response status: {res.status_code}")
+        
+        if res.status_code == 200:
+            data = res.json()
+            items = parse_instagram_json(data)
+            if items:
+                return items
+    except Exception as e:
+        logger.error(f"Method 1 failed: {e}")
+
+    # Method 2: Embed Page HTML Parsing
+    try:
+        embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+        logger.info(f"Fallback request to embed: {embed_url}")
+        
+        res = session.get(embed_url, headers=headers, timeout=15)
+        if res.status_code == 200:
+            items = parse_embed_html(res.text)
+            if items:
+                return items
+    except Exception as e:
+        logger.error(f"Method 2 failed: {e}")
+        
+    return {"success": False, "error": "دریافت اطلاعات پست ناموفق بود (ممکن است پست خصوصی باشد)"}
+
+def parse_instagram_json(data):
+    try:
+        media_items = []
+        caption = ""
+        
+        # Navigate json structure
+        items = data.get('items', [])
+        if not items:
+            items = [data.get('graphql', {}).get('shortcode_media', {})]
             
-            # Get media URLs
-            if post.typename == 'GraphSidecar':
-                logger.info("Processing carousel")
-                for node in post.get_sidecar_nodes():
-                    try:
-                        if node.is_video:
-                            media_items.append({
-                                "type": "video",
-                                "url": node.video_url,
-                                "thumbnailUrl": node.display_url
-                            })
-                        else:
-                            media_items.append({
-                                "type": "image",
-                                "url": node.display_url,
-                                "thumbnailUrl": None
-                            })
-                    except Exception as e:
-                        logger.error(f"Error processing node: {e}")
-                        continue
+        if not items or not items[0]:
+            return None
+            
+        item = items[0]
+        
+        # Extract caption
+        caption_data = item.get('caption')
+        if isinstance(caption_data, dict):
+            caption = caption_data.get('text', '')
+        elif item.get('edge_media_to_caption'):
+            edges = item.get('edge_media_to_caption', {}).get('edges', [])
+            if edges:
+                caption = edges[0].get('node', {}).get('text', '')
+
+        # Check Carousel (Carousel/Sidecar)
+        carousel_media = item.get('carousel_media') or item.get('edge_sidecar_to_children', {}).get('edges', [])
+        
+        if carousel_media:
+            for sub in carousel_media:
+                node = sub.get('node', sub)
+                is_video = node.get('media_type') == 2 or node.get('is_video') or 'video_versions' in node
+                
+                url = ""
+                if is_video:
+                    video_versions = node.get('video_versions', [])
+                    url = video_versions[0].get('url') if video_versions else node.get('video_url', '')
+                else:
+                    image_versions = node.get('image_versions2', {}).get('candidates', [])
+                    url = image_versions[0].get('url') if image_versions else node.get('display_url', '')
+
+                if url:
+                    media_items.append({
+                        "type": "video" if is_video else "image",
+                        "url": url,
+                        "thumbnailUrl": None
+                    })
+        else:
+            is_video = item.get('media_type') == 2 or item.get('is_video') or 'video_versions' in item
+            url = ""
+            if is_video:
+                video_versions = item.get('video_versions', [])
+                url = video_versions[0].get('url') if video_versions else item.get('video_url', '')
             else:
-                # Single post
-                try:
-                    if post.is_video:
-                        media_items.append({
-                            "type": "video",
-                            "url": post.video_url,
-                            "thumbnailUrl": post.url
-                        })
-                    else:
-                        media_items.append({
-                            "type": "image",
-                            "url": post.url,
-                            "thumbnailUrl": None
-                        })
-                except Exception as e:
-                    logger.error(f"Error getting media URL: {e}")
-            
-            if not media_items:
-                return jsonify({"success": False, "error": "No media found"}), 404
-            
-            logger.info(f"Success! {len(media_items)} items")
-            
-            return jsonify({
+                image_versions = item.get('image_versions2', {}).get('candidates', [])
+                url = image_versions[0].get('url') if image_versions else item.get('display_url', '')
+
+            if url:
+                media_items.append({
+                    "type": "video" if is_video else "image",
+                    "url": url,
+                    "thumbnailUrl": None
+                })
+
+        if media_items:
+            return {
                 "success": True,
                 "data": {
                     "caption": caption,
                     "mediaItems": media_items
                 }
-            })
-            
-        except instaloader.exceptions.QueryReturnedBadRequestException:
-            logger.error("Bad request - possibly private post or session expired")
-            return jsonify({
-                "success": False,
-                "error": "پست خصوصی است یا session منقضی شده"
-            }), 403
-            
-        except instaloader.exceptions.LoginRequiredException:
-            logger.error("Login required")
-            if sessionid in active_sessions:
-                del active_sessions[sessionid]
-            return jsonify({
-                "success": False,
-                "error": "لطفاً دوباره وارد شوید"
-            }), 401
-            
-        except Exception as e:
-            logger.exception(f"Download error: {e}")
-            return jsonify({
-                "success": False,
-                "error": f"خطا: {str(e)}"
-            }), 500
-        
+            }
     except Exception as e:
-        logger.exception(f"Error: {e}")
-        return jsonify({"success": False, "error": str(e)}), 500
+        logger.error(f"Error parsing JSON: {e}")
+    return None
+
+def parse_embed_html(html):
+    try:
+        media_items = []
+        video_pattern = r'"video_url":"([^"]+)"'
+        videos = re.findall(video_pattern, html)
+        for v in videos:
+            media_items.append({"type": "video", "url": v.replace('\\/', '/'), "thumbnailUrl": None})
+            
+        if not media_items:
+            image_pattern = r'"display_url":"([^"]+)"'
+            images = re.findall(image_pattern, html)
+            for img in images:
+                url = img.replace('\\/', '/')
+                if 'cdninstagram' in url or 'fbcdn' in url:
+                    media_items.append({"type": "image", "url": url, "thumbnailUrl": None})
+                    break
+
+        if media_items:
+            return {
+                "success": True,
+                "data": {
+                    "caption": "",
+                    "mediaItems": media_items
+                }
+            }
+    except Exception as e:
+        logger.error(f"Error parsing Embed HTML: {e}")
+    return None
 
 def extract_shortcode(url):
     patterns = [
