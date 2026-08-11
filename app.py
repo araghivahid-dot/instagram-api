@@ -3,6 +3,7 @@ from flask_cors import CORS
 import instaloader
 import logging
 from datetime import datetime
+import re
 
 app = Flask(__name__)
 CORS(app)
@@ -10,40 +11,56 @@ CORS(app)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Store sessions in memory (for single user)
-active_session = None
+# Store sessions (for production use Redis or database)
+active_sessions = {}
 
 @app.route('/')
 def home():
     return jsonify({
         "status": "ok",
-        "message": "Instagram Downloader API with Login Support",
-        "version": "4.0.0",
-        "hasSession": active_session is not None
+        "message": "Instagram Downloader API with Cookie Support",
+        "version": "5.0.0",
+        "activeSessions": len(active_sessions)
     })
 
-@app.route('/login', methods=['POST'])
-def login():
-    global active_session
-    
+@app.route('/login-with-cookies', methods=['POST'])
+def login_with_cookies():
     try:
         data = request.get_json()
-        username = data.get('username')
-        password = data.get('password')
+        cookies = data.get('cookies')
+        sessionid = data.get('sessionid')
         
-        if not username or not password:
+        if not cookies or not sessionid:
             return jsonify({
                 "success": False,
-                "error": "Username and password required"
+                "error": "Cookies and sessionid required"
             }), 400
         
-        logger.info(f"Login attempt for user: {username}")
+        logger.info(f"Login attempt with sessionid: {sessionid[:10]}...")
         
+        # Create Instaloader instance
         L = instaloader.Instaloader()
         
+        # Load session from cookies
         try:
-            L.login(username, password)
-            active_session = {
+            # Extract username from cookies
+            username = extract_username_from_cookies(cookies)
+            
+            if not username:
+                return jsonify({
+                    "success": False,
+                    "error": "Could not extract username from cookies"
+                }), 400
+            
+            # Set session manually
+            L.context._session.cookies.update(parse_cookies(cookies))
+            L.context.username = username
+            
+            # Test if session is valid by trying to get user info
+            profile = instaloader.Profile.from_username(L.context, username)
+            
+            # Store session
+            active_sessions[sessionid] = {
                 'loader': L,
                 'username': username,
                 'logged_in_at': datetime.now().isoformat()
@@ -57,16 +74,11 @@ def login():
                 "username": username
             })
             
-        except instaloader.exceptions.BadCredentialsException:
+        except Exception as e:
+            logger.exception(f"Session validation failed: {e}")
             return jsonify({
                 "success": False,
-                "error": "نام کاربری یا رمز عبور اشتباه است"
-            }), 401
-            
-        except instaloader.exceptions.TwoFactorAuthRequiredException:
-            return jsonify({
-                "success": False,
-                "error": "نیاز به تایید دو مرحله‌ای دارید"
+                "error": "کوکی‌های ارسال شده نامعتبر است"
             }), 401
             
     except Exception as e:
@@ -78,8 +90,8 @@ def login():
 
 @app.route('/logout', methods=['POST'])
 def logout():
-    global active_session
-    active_session = None
+    global active_sessions
+    active_sessions.clear()
     
     return jsonify({
         "success": True,
@@ -88,17 +100,10 @@ def logout():
 
 @app.route('/download', methods=['POST'])
 def download():
-    global active_session
-    
     try:
-        if not active_session:
-            return jsonify({
-                "success": False,
-                "error": "لطفاً ابتدا وارد حساب اینستاگرام شوید"
-            }), 401
-        
         data = request.get_json()
         post_url = data.get('url')
+        sessionid = data.get('sessionid')
         
         logger.info(f"Download request: {post_url}")
         
@@ -108,6 +113,13 @@ def download():
                 "error": "URL is required"
             }), 400
         
+        # Check if we have an active session
+        if not sessionid or sessionid not in active_sessions:
+            return jsonify({
+                "success": False,
+                "error": "لطفاً ابتدا وارد حساب خود شوید"
+            }), 401
+        
         shortcode = extract_shortcode(post_url)
         if not shortcode:
             return jsonify({
@@ -115,7 +127,7 @@ def download():
                 "error": "Invalid Instagram URL"
             }), 400
         
-        L = active_session['loader']
+        L = active_sessions[sessionid]['loader']
         
         try:
             post = instaloader.Post.from_shortcode(L.context, shortcode)
@@ -125,6 +137,7 @@ def download():
             
             # Check if carousel
             if post.typename == 'GraphSidecar':
+                logger.info("Processing carousel post")
                 for node in post.get_sidecar_nodes():
                     if node.is_video:
                         media_items.append({
@@ -164,7 +177,10 @@ def download():
             })
             
         except instaloader.exceptions.LoginRequiredException:
-            active_session = None
+            # Session expired
+            if sessionid in active_sessions:
+                del active_sessions[sessionid]
+            
             return jsonify({
                 "success": False,
                 "error": "Session expired. Please login again"
@@ -185,7 +201,6 @@ def download():
         }), 500
 
 def extract_shortcode(url):
-    import re
     patterns = [
         r'instagram\.com/p/([A-Za-z0-9_-]+)',
         r'instagram\.com/reel/([A-Za-z0-9_-]+)',
@@ -197,6 +212,30 @@ def extract_shortcode(url):
         if match:
             return match.group(1)
     return None
+
+def extract_username_from_cookies(cookies):
+    """Extract username from ds_user_id or other cookie values"""
+    patterns = [
+        r'ds_user_id=([^;]+)',
+        r'sessionid=([^;]+)'
+    ]
+    
+    for pattern in patterns:
+        match = re.search(pattern, cookies)
+        if match:
+            # For now return the match, in production you'd fetch username via API
+            return match.group(1)
+    return None
+
+def parse_cookies(cookie_string):
+    """Parse cookie string into dictionary"""
+    cookies = {}
+    for item in cookie_string.split(';'):
+        item = item.strip()
+        if '=' in item:
+            key, value = item.split('=', 1)
+            cookies[key] = value
+    return cookies
 
 if __name__ == '__main__':
     import os
