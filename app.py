@@ -4,6 +4,7 @@ import instaloader
 import logging
 from datetime import datetime
 import re
+import requests
 
 app = Flask(__name__)
 CORS(app)
@@ -17,8 +18,8 @@ active_sessions = {}
 def home():
     return jsonify({
         "status": "ok",
-        "message": "Instagram Downloader API with Cookie Support",
-        "version": "5.0.0",
+        "message": "Instagram Downloader API",
+        "version": "6.0.0",
         "activeSessions": len(active_sessions)
     })
 
@@ -28,7 +29,7 @@ def login_with_cookies():
         data = request.get_json()
         cookies_input = data.get('cookies', '')
         
-        logger.info(f"Login attempt with cookies: {cookies_input[:50]}...")
+        logger.info(f"Login attempt with cookies length: {len(cookies_input)}")
         
         if not cookies_input:
             return jsonify({
@@ -36,88 +37,73 @@ def login_with_cookies():
                 "error": "Cookies required"
             }), 400
         
-        # Extract sessionid from cookies string
-        sessionid = extract_cookie_value(cookies_input, 'sessionid')
-        ds_user_id = extract_cookie_value(cookies_input, 'ds_user_id')
+        # Parse cookies
+        cookie_dict = parse_cookies(cookies_input)
+        
+        # Extract important values
+        sessionid = cookie_dict.get('sessionid', '')
+        ds_user_id = cookie_dict.get('ds_user_id', '')
+        csrftoken = cookie_dict.get('csrftoken', '')
+        
+        logger.info(f"sessionid: {sessionid[:20] if sessionid else 'missing'}...")
+        logger.info(f"ds_user_id: {ds_user_id}")
+        logger.info(f"csrftoken: {csrftoken[:20] if csrftoken else 'missing'}...")
         
         if not sessionid:
             return jsonify({
                 "success": False,
-                "error": "sessionid not found in cookies"
+                "error": "sessionid not found"
             }), 400
         
-        logger.info(f"Extracted sessionid: {sessionid[:20]}...")
-        logger.info(f"Extracted ds_user_id: {ds_user_id}")
-        
-        # Create Instaloader instance
+        # Create Instaloader
         L = instaloader.Instaloader()
         
-        # Parse all cookies
-        cookie_dict = parse_cookies(cookies_input)
-        
-        # Set cookies to session
+        # Set all cookies
         for key, value in cookie_dict.items():
-            L.context._session.cookies.set(key, value, domain='.instagram.com', path='/')
+            L.context._session.cookies.set(
+                key, 
+                value, 
+                domain='.instagram.com',
+                path='/'
+            )
         
-        # Set username if available
-        if ds_user_id:
-            L.context.username = ds_user_id
+        # Set additional headers
+        L.context._session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36',
+            'X-CSRFToken': csrftoken,
+            'X-Instagram-AJAX': '1',
+            'X-Requested-With': 'XMLHttpRequest',
+        })
         
-        # Test session by getting profile
-        try:
-            if ds_user_id:
-                profile = instaloader.Profile.from_username(L.context, ds_user_id)
-                username = profile.username
-            else:
-                # Try to get own profile
-                username = ds_user_id if ds_user_id else "user"
-            
-            # Store session
-            active_sessions[sessionid] = {
-                'loader': L,
-                'username': username,
-                'logged_in_at': datetime.now().isoformat()
-            }
-            
-            logger.info(f"Login successful for: {username}")
-            
-            return jsonify({
-                "success": True,
-                "message": "Login successful",
-                "username": username
-            })
-            
-        except Exception as e:
-            logger.exception(f"Session validation failed: {e}")
-            
-            # Try to still save session even if validation failed
-            active_sessions[sessionid] = {
-                'loader': L,
-                'username': ds_user_id if ds_user_id else 'user',
-                'logged_in_at': datetime.now().isoformat()
-            }
-            
-            return jsonify({
-                "success": True,
-                "message": "Login successful (validation skipped)",
-                "username": ds_user_id if ds_user_id else 'user'
-            })
+        # Store session with cookies string as key
+        session_key = sessionid
+        active_sessions[session_key] = {
+            'loader': L,
+            'username': ds_user_id if ds_user_id else 'user',
+            'cookies': cookie_dict,
+            'logged_in_at': datetime.now().isoformat()
+        }
+        
+        logger.info(f"Session stored with key: {session_key[:20]}...")
+        
+        return jsonify({
+            "success": True,
+            "message": "Login successful",
+            "username": ds_user_id if ds_user_id else 'user',
+            "sessionKey": session_key
+        })
             
     except Exception as e:
         logger.exception(f"Login error: {e}")
         return jsonify({
             "success": False,
-            "error": f"Login failed: {str(e)}"
+            "error": f"Login error: {str(e)}"
         }), 500
 
 @app.route('/logout', methods=['POST'])
 def logout():
-    global active_sessions
     active_sessions.clear()
-    return jsonify({
-        "success": True,
-        "message": "Logged out"
-    })
+    return jsonify({"success": True})
 
 @app.route('/download', methods=['POST'])
 def download():
@@ -126,66 +112,55 @@ def download():
         post_url = data.get('url')
         sessionid = data.get('sessionid')
         
-        logger.info(f"Download request: {post_url}")
-        logger.info(f"Using sessionid: {sessionid[:20] if sessionid else 'None'}...")
+        logger.info(f"Download: {post_url}")
+        logger.info(f"Session: {sessionid[:20] if sessionid else 'None'}...")
         
         if not post_url:
-            return jsonify({
-                "success": False,
-                "error": "URL is required"
-            }), 400
+            return jsonify({"success": False, "error": "URL required"}), 400
         
-        if not sessionid or sessionid not in active_sessions:
-            return jsonify({
-                "success": False,
-                "error": "Please login first"
-            }), 401
+        if not sessionid:
+            return jsonify({"success": False, "error": "Please login first"}), 401
+        
+        # Find session
+        session_data = None
+        for key, value in active_sessions.items():
+            if key == sessionid or key.startswith(sessionid[:20]):
+                session_data = value
+                break
+        
+        if not session_data:
+            logger.error(f"Session not found. Available sessions: {list(active_sessions.keys())}")
+            return jsonify({"success": False, "error": "Session expired"}), 401
         
         shortcode = extract_shortcode(post_url)
         if not shortcode:
-            return jsonify({
-                "success": False,
-                "error": "Invalid Instagram URL"
-            }), 400
+            return jsonify({"success": False, "error": "Invalid URL"}), 400
         
-        L = active_sessions[sessionid]['loader']
+        L = session_data['loader']
+        
+        logger.info(f"Fetching post: {shortcode}")
         
         try:
             post = instaloader.Post.from_shortcode(L.context, shortcode)
             
             media_items = []
-            caption = post.caption if post.caption else ""
+            caption = post.caption or ""
             
             if post.typename == 'GraphSidecar':
-                logger.info("Processing carousel post")
                 for node in post.get_sidecar_nodes():
-                    if node.is_video:
-                        media_items.append({
-                            "type": "video",
-                            "url": node.video_url,
-                            "thumbnailUrl": node.display_url
-                        })
-                    else:
-                        media_items.append({
-                            "type": "image",
-                            "url": node.display_url,
-                            "thumbnailUrl": None
-                        })
+                    media_items.append({
+                        "type": "video" if node.is_video else "image",
+                        "url": node.video_url if node.is_video else node.display_url,
+                        "thumbnailUrl": node.display_url if node.is_video else None
+                    })
             else:
-                if post.is_video:
-                    media_items.append({
-                        "type": "video",
-                        "url": post.video_url,
-                        "thumbnailUrl": post.url
-                    })
-                else:
-                    media_items.append({
-                        "type": "image",
-                        "url": post.url,
-                        "thumbnailUrl": None
-                    })
+                media_items.append({
+                    "type": "video" if post.is_video else "image",
+                    "url": post.video_url if post.is_video else post.url,
+                    "thumbnailUrl": post.url if post.is_video else None
+                })
             
-            logger.info(f"Found {len(media_items)} media items")
+            logger.info(f"Success! Found {len(media_items)} items")
             
             return jsonify({
                 "success": True,
@@ -196,22 +171,15 @@ def download():
             })
             
         except Exception as e:
-            logger.exception(f"Download error: {e}")
-            
-            if sessionid in active_sessions:
-                del active_sessions[sessionid]
-            
+            logger.exception(f"Post fetch error: {e}")
             return jsonify({
                 "success": False,
-                "error": f"Download failed: {str(e)}"
+                "error": f"Failed to fetch post: {str(e)}"
             }), 500
         
     except Exception as e:
-        logger.exception(f"Error: {e}")
-        return jsonify({
-            "success": False,
-            "error": str(e)
-        }), 500
+        logger.exception(f"Download error: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
 
 def extract_shortcode(url):
     patterns = [
@@ -219,23 +187,13 @@ def extract_shortcode(url):
         r'instagram\.com/reel/([A-Za-z0-9_-]+)',
         r'instagram\.com/tv/([A-Za-z0-9_-]+)'
     ]
-    
     for pattern in patterns:
         match = re.search(pattern, url)
         if match:
             return match.group(1)
     return None
 
-def extract_cookie_value(cookies_string, cookie_name):
-    """Extract specific cookie value from cookie string"""
-    pattern = f'{cookie_name}=([^;]+)'
-    match = re.search(pattern, cookies_string)
-    if match:
-        return match.group(1).strip()
-    return None
-
 def parse_cookies(cookie_string):
-    """Parse cookie string into dictionary"""
     cookies = {}
     for item in cookie_string.split(';'):
         item = item.strip()
